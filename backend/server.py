@@ -4065,7 +4065,13 @@ async def get_recipe_suggestions(
     suggest_later = False
     if not relevant:
         gemini_key = _get_recipes_ai_api_key()
-        if is_test_env() and mock_ai_enabled() and stock_names:
+        # BUG-108 : un appel passif (count_usage=false : accueil, rafraîchissement
+        # en arrière-plan des associations, jusqu'à 4 par mutation de stock) n'a
+        # aucun effet de bord. Pas de repli IA : il coûte un appel à Gemini et
+        # réserve le quota « recettes suggérées », que seul l'onglet Recettes
+        # consomme (BUG-048, BUG-106). Pas de signalement non plus (plus bas) :
+        # il remplacerait la recette IA et multiplierait les e-mails.
+        if count_usage and is_test_env() and mock_ai_enabled() and stock_names:
             mock_ai_raw: dict[str, Any] = {
                 **TEST_FIXTURES["ai_recipe"],
                 "id": "mock-ai-recipe",
@@ -4073,7 +4079,7 @@ async def get_recipe_suggestions(
             ai_scored = await _save_ai_recipe_to_stores(mock_ai_raw, stock_names=stock_names)
             relevant = [ai_scored]
             logger.info("TEST_MODE AI recipe fixture used user=%s", uid)
-        elif gemini_key and stock_names:
+        elif count_usage and gemini_key and stock_names:
             # C3 — même garde-fou de quota que /api/recipes/ai : réservation atomique
             # AVANT l'appel Gemini, remboursée si aucune recette utilisable n'en ressort.
             # Sans ce contrôle, ce repli (déclenché ici automatiquement, jusqu'à 4 fois en
@@ -4134,8 +4140,9 @@ async def get_recipe_suggestions(
         if not relevant:
             # Ne signaler un gap que si l'utilisateur a bien des ingrédients en stock
             # correspondant au filtre actif. Un stock vide ou un filtre temporel sans
-            # produits expirants ne doit pas déclencher d'e-mail.
-            if stock_names:
+            # produits expirants ne doit pas déclencher d'e-mail. Un appel passif
+            # non plus (BUG-108) : seule une consultation compte.
+            if stock_names and count_usage:
                 reference_recipe = scored[0] if scored else None
                 # BUG-103 : un article est couvert s'il fournit un ingrédient
                 # requis de la recette de référence, selon la même règle que le

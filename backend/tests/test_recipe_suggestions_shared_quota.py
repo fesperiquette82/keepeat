@@ -170,3 +170,105 @@ class TestSharedRecipesQuota:
         assert resp.status_code == 200
         assert app_state.docs[counter_id]["used"] == 9
         server.app.dependency_overrides.clear()
+
+
+class _NoMatchCursor:
+    """Catalogue sans recette pour le stock (poulet) : le repli IA est en jeu."""
+
+    async def to_list(self, length=500):
+        return [{
+            "id": "recipe_saumon",
+            "title": "Saumon grillé",
+            "ingredients": [{"name": "saumon", "optional": False}],
+            "steps": ["Griller"],
+            "is_active": True,
+        }]
+
+
+def _setup_no_catalog_match(monkeypatch, server):
+    app_state, counter_id = _setup_common(monkeypatch, server, app_state_used=0)
+    server.recipes_col.find = MagicMock(return_value=_NoMatchCursor())
+    monkeypatch.setattr(server, "_get_recipes_ai_api_key", lambda: "fake-gemini-key")
+    ai_gap_fill = AsyncMock(return_value={"title": "Poulet rôti express", "ingredients": [{"name": "poulet"}], "steps": ["Rôtir"]})
+    monkeypatch.setattr(server, "_ai_gap_fill", ai_gap_fill)
+    save_ai = AsyncMock(return_value={"id": "ai_poulet", "title": "Poulet rôti express", "ingredients": [], "steps": ["Rôtir"]})
+    monkeypatch.setattr(server, "_save_ai_recipe_to_stores", save_ai)
+    upsert_gap = AsyncMock(return_value=True)
+    monkeypatch.setattr(server, "_upsert_recipe_gap", upsert_gap)
+    return app_state, counter_id, ai_gap_fill, save_ai, upsert_gap
+
+
+class TestPassiveCallsHaveNoSideEffects:
+    """BUG-108 (relecture de Codex sur la PR #175) : `count_usage=false`
+    n'épargnait le quota que pour les recettes du catalogue. Sans recette
+    correspondante, le repli IA appelait quand même Gemini et réservait le
+    quota « recettes suggérées » : l'accueil (BUG-106) et les rafraîchissements
+    en arrière-plan (jusqu'à 4 par mutation de stock) l'entamaient encore.
+    Un appel passif n'a plus aucun effet de bord : ni IA, ni quota, ni
+    signalement de recette manquante (qui remplacerait la recette IA et
+    multiplierait les e-mails). L'onglet Recettes garde tout cela."""
+
+    def test_bug_108_passive_call_never_calls_ai_nor_consumes_quota(self, monkeypatch):
+        server = _load_server(monkeypatch)
+        app_state, counter_id, ai_gap_fill, save_ai, upsert_gap = _setup_no_catalog_match(monkeypatch, server)
+        client = _client_for(server)
+
+        resp = client.get("/api/recipes/suggestions?filter=stock&count_usage=false")
+
+        assert resp.status_code == 200
+        assert resp.json() == []
+        ai_gap_fill.assert_not_awaited()
+        save_ai.assert_not_awaited()
+        upsert_gap.assert_not_awaited()
+        assert app_state.docs[counter_id]["used"] == 0
+        server.app.dependency_overrides.clear()
+
+    def test_active_call_keeps_the_ai_fallback_and_its_quota(self, monkeypatch):
+        server = _load_server(monkeypatch)
+        app_state, counter_id, ai_gap_fill, save_ai, upsert_gap = _setup_no_catalog_match(monkeypatch, server)
+        client = _client_for(server)
+
+        resp = client.get("/api/recipes/suggestions?filter=stock")
+
+        assert resp.status_code == 200
+        assert [recipe["id"] for recipe in resp.json()] == ["ai_poulet"]
+        ai_gap_fill.assert_awaited_once()
+        upsert_gap.assert_not_awaited()
+        assert app_state.docs[counter_id]["used"] == 1
+        server.app.dependency_overrides.clear()
+
+    def test_active_call_without_ai_recipe_still_reports_the_gap(self, monkeypatch):
+        server = _load_server(monkeypatch)
+        app_state, counter_id, ai_gap_fill, _save_ai, upsert_gap = _setup_no_catalog_match(monkeypatch, server)
+        ai_gap_fill.return_value = None
+        client = _client_for(server)
+
+        resp = client.get("/api/recipes/suggestions?filter=stock")
+
+        assert resp.status_code == 200
+        assert resp.json() == []
+        upsert_gap.assert_awaited_once()
+        assert app_state.docs[counter_id]["used"] == 0  # réservation remboursée
+        server.app.dependency_overrides.clear()
+
+    def test_bug_108_test_mode_mirrors_production(self, monkeypatch):
+        """En mode test, la recette IA simulée remplace Gemini : elle suit la
+        même règle, pour que les tests de bout en bout voient le comportement
+        réel de la production."""
+        server = _load_server(monkeypatch)
+        _app_state, _counter_id, ai_gap_fill, save_ai, _upsert_gap = _setup_no_catalog_match(monkeypatch, server)
+        monkeypatch.setenv("APP_ENV", "test")
+        monkeypatch.setenv("MOCK_AI", "true")
+        client = _client_for(server)
+
+        passive = client.get("/api/recipes/suggestions?filter=stock&count_usage=false")
+        assert passive.status_code == 200
+        assert passive.json() == []
+        save_ai.assert_not_awaited()
+
+        active = client.get("/api/recipes/suggestions?filter=stock")
+        assert active.status_code == 200
+        assert [recipe["id"] for recipe in active.json()] == ["ai_poulet"]
+        save_ai.assert_awaited_once()
+        ai_gap_fill.assert_not_awaited()  # simulée : Gemini n'est pas appelé
+        server.app.dependency_overrides.clear()
